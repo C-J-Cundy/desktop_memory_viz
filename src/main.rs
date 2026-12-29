@@ -256,7 +256,13 @@ fn pair_alloc_free(
     // *before* the recording window. Treat the first free for an unseen
     // address as if it had been allocated at the trace start.
     let first_time = events.first().map(|e| e.3).unwrap_or(0);
-    let mut ever_seen: HashSet<u64> = HashSet::new();
+    // Seeded with the `live_blocks` addresses, which already get a baseline
+    // rect below. A free for one of them is the first mention of that address
+    // in `events`, so without this the branch would synthesize a second rect
+    // for the same allocation and count its memory twice. This is the common
+    // case under --time-start-sec, where allocations live at the start of the
+    // window are passed in through `live_blocks` and many are freed inside it.
+    let mut ever_seen: HashSet<u64> = live_blocks.iter().map(|&(addr, _)| addr).collect();
 
     for &(action, addr, size, time_us, frame_idx) in events {
         match action {
@@ -3083,6 +3089,26 @@ mod tests {
         assert_eq!(baselines.len(), 2);
         let total_baseline: u64 = baselines.iter().map(|r| r.size).sum();
         assert_eq!(total_baseline, 1024 + 2048);
+    }
+
+    #[test]
+    fn live_block_freed_inside_window_is_not_counted_twice() {
+        // With --time-start-sec, allocations that were live at the start of the
+        // window arrive through `live_blocks`. When such an allocation is freed
+        // inside the window, the free is the first mention of its address in
+        // `events`, so the pre-window-free branch would synthesize a second rect
+        // for the same allocation on top of its baseline rect.
+        let events: Vec<(u8, u64, u64, i64, u32)> = vec![
+            (1, 0xA, 360_192, 100, 7), // free of an alloc that pre-dated the window
+            (0, 0xB, 512, 110, 3),
+            (1, 0xB, 512, 200, 3),
+        ];
+        let live_blocks = vec![(0xA_u64, 360_192_u64)];
+        let rects = pair_alloc_free(&events, 1000, &live_blocks);
+        let for_a: Vec<_> = rects.iter().filter(|r| r.size == 360_192).collect();
+        assert_eq!(for_a.len(), 1, "0xA must produce exactly one rect");
+        assert!(for_a[0].is_static_baseline);
+        assert_eq!(rects.len(), 2, "one baseline rect for 0xA plus one for 0xB");
     }
 
     #[test]
